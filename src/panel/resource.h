@@ -1,0 +1,27 @@
+#pragma once
+
+#ifndef IDC_STATIC
+#  define IDC_STATIC (-1)
+#endif
+
+#define IDD_PANEL 100
+#define IDI_PANEL 101
+
+#define IDC_OUTPUT 1001
+#define IDC_INPUT 1002
+#define IDC_RATE 1003
+#define IDC_BUFFER 1004
+#define IDC_BUFFER_HINT 1005
+#define IDC_MARGIN 1006
+#define IDC_MARGIN_HINT 1007
+#define IDC_ADAPTIVE 1008
+#define IDC_MAX_MARGIN 1009
+#define IDC_CORE 1010
+#define IDC_SLEEP 1011
+#define IDC_STATUS 1012
+#define IDC_TEST 1013
+#define IDC_DRIVER 1014
+#define IDC_INSTALL 1015
+#define IDC_DEFAULTS 1016
+#define IDC_APPLY 1017
+#define IDC_MAX_MARGIN_UNIT 1018

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include "hyperasio/asio_abi.h"
@@ -32,6 +33,8 @@ struct Host {
     std::int32_t next = 1;
     std::int32_t expected = 0;
     void (*extra)(Host&, Long index) = nullptr;
+    std::function<void()> onReset;  // set: the host supports reset requests
+    std::atomic<int> resets{0};
 
     bool create(IASIO* d, Long frames, std::vector<Long> inputs, std::vector<Long> outputs) {
         driver = d;
@@ -88,10 +91,14 @@ struct Host {
         switch (selector) {
             case kSelectorSupported:
                 return value == kLatenciesChanged || value == kEngineVersion || value == kOverload ||
-                       (value == kSupportsTimeInfo && active->timeInfo);
+                       (value == kSupportsTimeInfo && active->timeInfo) || (value == kResetRequest && active->onReset);
             case kSupportsTimeInfo: return active->timeInfo;
             case kEngineVersion: return 2;
             case kLatenciesChanged: ++active->latencyChanges; return 1;
+            case kResetRequest:
+                ++active->resets;
+                active->onReset();
+                return 1;
             default: return 0;
         }
     }

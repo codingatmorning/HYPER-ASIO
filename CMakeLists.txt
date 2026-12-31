@@ -34,9 +34,13 @@ add_library(hyperasio_core STATIC
   src/device/factory.cpp
   src/device/sim_device.cpp
   src/driver/driver.cpp
-  src/driver/settings.cpp)
+  src/driver/settings.cpp
+  src/driver/status.cpp)
 set_target_properties(hyperasio_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(hyperasio_core PUBLIC hyperasio_flags)
+
+add_library(hyperasio_panel_model STATIC src/panel/model.cpp)
+target_link_libraries(hyperasio_panel_model PUBLIC hyperasio_core)
 
 if(WIN32)
   target_compile_definitions(hyperasio_flags INTERFACE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -57,7 +61,22 @@ if(WIN32)
 
   add_executable(hyperasioctl tools/hyperasioctl.cpp)
   target_link_libraries(hyperasioctl PRIVATE hyperasio_core)
-  install(TARGETS hyperasio hyperasioctl RUNTIME DESTINATION .)
+
+  enable_language(RC)
+  set(panel_resources src/panel/panel.rc)
+  if(MSVC)
+    list(APPEND panel_resources src/panel/panel.manifest)
+  endif()
+  set_source_files_properties(src/panel/panel.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/panel/panel.manifest;${CMAKE_SOURCE_DIR}/src/panel/panel.ico")
+  add_library(hyperasio_panel_window STATIC src/panel/panel.cpp src/panel/install.cpp)
+  target_link_libraries(hyperasio_panel_window PUBLIC hyperasio_panel_model comctl32 gdi32 shell32)
+  # The driver opens this program when a host asks for its control panel.
+  add_executable(hyperasio_panel WIN32 src/panel/main.cpp ${panel_resources})
+  set_target_properties(hyperasio_panel PROPERTIES OUTPUT_NAME hyperasio-panel)
+  target_link_libraries(hyperasio_panel PRIVATE hyperasio_panel_window)
+
+  install(TARGETS hyperasio hyperasio_panel hyperasioctl RUNTIME DESTINATION .)
 else()
   # The driver object, engine and tests also build here, against the simulated device.
   target_sources(hyperasio_core PRIVATE src/platform/realtime_posix.cpp)
@@ -74,6 +93,10 @@ if(HYPERASIO_TESTS)
   hyperasio_test(frame_copy_test)
   add_test(NAME frame_copy COMMAND frame_copy_test)
 
+  hyperasio_test(panel_model_test)
+  target_link_libraries(panel_model_test PRIVATE hyperasio_panel_model)
+  add_test(NAME panel_model COMMAND panel_model_test)
+
   hyperasio_test(engine_test)
   foreach(case sub_sample_lead round_trip hardware_sweep slow_callback stall long_stall stall_silence drift
                position_model register_glitch late_report)
@@ -82,7 +105,7 @@ if(HYPERASIO_TESTS)
 
   # Real-time tests spin on fixed cores, so they must not run beside anything else.
   hyperasio_test(driver_test)
-  set(realtime contract loopback output_ready lifecycle)
+  set(realtime contract loopback output_ready lifecycle settings_change reset_inside_message)
   foreach(case ${realtime})
     add_test(NAME driver.${case} COMMAND driver_test ${case})
     set_tests_properties(driver.${case} PROPERTIES RUN_SERIAL ON)
@@ -93,7 +116,11 @@ if(HYPERASIO_TESTS)
     add_test(NAME wavert COMMAND wavert_test)
     hyperasio_test(dll_test)
     add_test(NAME dll COMMAND dll_test $<TARGET_FILE:hyperasio>)
-    set_tests_properties(wavert dll PROPERTIES RUN_SERIAL ON)
+    hyperasio_test(panel_test)
+    target_sources(panel_test PRIVATE ${panel_resources})
+    target_link_libraries(panel_test PRIVATE hyperasio_panel_window)
+    add_test(NAME panel COMMAND panel_test)
+    set_tests_properties(wavert dll panel PROPERTIES RUN_SERIAL ON)
   endif()
 
   add_executable(latency_bench bench/latency_bench.cpp)

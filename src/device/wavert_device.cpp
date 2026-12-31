@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 #include "device/factory.h"
 #include "device/ks_transport.h"
@@ -367,6 +368,15 @@ bool contains(const std::string& text, const std::string& part) {
     return std::search(text.begin(), text.end(), part.begin(), part.end(), same) != text.end();
 }
 
+// Two identical devices would share a name, so later ones get a number.
+std::vector<Filter> namedFilters(Transport& t) {
+    std::vector<Filter> filters = t.filters();
+    std::map<std::string, int> seen;
+    for (Filter& f : filters)
+        if (const int n = ++seen[f.name]; n > 1) f.name += " #" + std::to_string(n);
+    return filters;
+}
+
 struct Match {
     std::shared_ptr<FilterHandle> filter;
     PinInfo pin;
@@ -378,8 +388,11 @@ struct Match {
 bool findPin(Transport& t, bool render, const std::string& name, const std::wstring& instance, double rate, Match& match,
              std::string& error) {
     DWORD lastError = ERROR_SUCCESS;
-    for (Filter& f : t.filters()) {
-        if (!name.empty() && !contains(f.name, name)) continue;
+    std::vector<Filter> filters = namedFilters(t);
+    // A full name means that very device, even if another one's name contains it.
+    const bool exact = std::any_of(filters.begin(), filters.end(), [&](const Filter& f) { return f.name == name; });
+    for (Filter& f : filters) {
+        if (!name.empty() && (exact ? f.name != name : !contains(f.name, name))) continue;
         if (!instance.empty() && f.deviceInstance != instance) continue;
         auto filter = std::make_shared<FilterHandle>(t, std::move(f));
         if (!filter->open(lastError)) continue;
@@ -489,7 +502,7 @@ std::unique_ptr<Device> createWaveRtDevice(Transport& t, const Settings& s, std:
 
 std::vector<DeviceDescription> listWaveRtDevices(Transport& t) {
     std::vector<DeviceDescription> list;
-    for (Filter& f : t.filters()) {
+    for (Filter& f : namedFilters(t)) {
         DeviceDescription d;
         d.name = f.name;
         FilterHandle filter(t, std::move(f));

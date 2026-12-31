@@ -22,6 +22,7 @@ using hyperasio::test::Host;
 namespace {
 
 struct FakeOptions {
+    bool similarNames = false;
     bool positionRegister = true;
     bool proposeFormat = true;
     bool busy = false;
@@ -40,6 +41,10 @@ public:
     DWORD lastRate = 0;
 
     std::vector<ks::Filter> filters() override {
+        if (opt.similarNames)
+            return {{L"\\\\?\\hda#spk2", L"HDAUDIO\\1", "Card / Speakers 2"},
+                    {L"\\\\?\\hda#spk", L"HDAUDIO\\1", "Card / Speakers"},
+                    {L"\\\\?\\hda#spk-b", L"HDAUDIO\\2", "Card / Speakers"}};
         return {{L"\\\\?\\hda#mic", L"HDAUDIO\\1", "Test Audio / Microphone"},
                 {L"\\\\?\\usb#spk", L"USB\\7", "Other Device / Headset"},
                 {L"\\\\?\\hda#spk", L"HDAUDIO\\1", "Test Audio / Speakers"}};
@@ -379,6 +384,21 @@ void selection() {
     CHECK(attempt("Headset", "", 0, 0).find("Headset") != std::string::npos);
     CHECK(attempt("Speakers", "Nothing", 0, 0).find("Nothing") != std::string::npos);
     CHECK(!attempt("none", "none", 0, 0).empty());
+
+    // What the control panel lists is what it gets, whatever the names look like.
+    FakeOptions o;
+    o.similarNames = true;
+    FakeKernel similar(o);
+    const auto names = listWaveRtDevices(similar);
+    CHECK(names.size() == 3 && names[2].name == "Card / Speakers #2");
+    for (const DeviceDescription& d : names) {
+        Settings s;
+        s.renderDevice = d.name;
+        std::string error;
+        const auto device = createWaveRtDevice(similar, s, error);
+        CHECK_MSG(device && device->caps().name == d.name, "%s", d.name.c_str());
+    }
+
     const auto list = listWaveRtDevices(kernel);
     CHECK(list.size() == 2 && list[0].inputs == 2 && list[0].outputs == 0 && list[1].outputs == 2);
     CHECK(kernel.open.empty() && kernel.protocolErrors == 0);

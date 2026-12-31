@@ -2,6 +2,7 @@
 // output back to its input. Runs on Linux and, unchanged, on Windows.
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "check.h"
@@ -151,6 +152,133 @@ void outputReadyFromAnotherThread() {
     d->Release();
 }
 
+// Settings as another process would change them.
+std::mutex g_settingsMutex;
+Settings g_settings;
+
+Settings currentSettings() {
+    std::lock_guard lock(g_settingsMutex);
+    return g_settings;
+}
+template <class F>
+void change(F f) {
+    std::lock_guard lock(g_settingsMutex);
+    f(g_settings);
+}
+std::unique_ptr<Device> deviceFor(const Settings& s, std::string& error) {
+    if (s.renderDevice != "missing") return createDevice(s, error);
+    error = "No such device";
+    return nullptr;
+}
+IASIO* newLiveDriver() {
+    change([](Settings& s) { s = {}, s.backend = "sim"; });
+    IASIO* d = new Driver(currentSettings(), &deviceFor, &currentSettings);
+    CHECK(d->init(nullptr) == True);
+    return d;
+}
+template <class F>
+bool within(int ms, F f) {
+    for (; ms > 0 && !f(); ms -= 10) sleepMs(10);
+    return f();
+}
+
+void settingsChange() {
+    IASIO* d = newLiveDriver();
+    Host h;
+    h.onReset = [] {};
+    CHECK(h.create(d, 1, {0}, {0}));
+    CHECK(!readStatus());
+    CHECK(d->start() == ASE_OK);
+    CHECK(within(1000, [] { return readStatus().has_value(); }));
+    if (const auto s = readStatus()) {
+        CHECK(!std::strcmp(s->device, "Simulated loopback") && s->rate == 48000 && s->blockFrames == 1 && s->blocks > 0);
+        CHECK(s->inputLatency >= 1 && s->outputLatency >= 1 && !s->settingsPending);
+    }
+    sleepMs(500);
+    CHECK(h.resets == 0);
+    change([](Settings& s) { s.preferredBuffer = 64, s.sampleRate = 96000; });
+    CHECK(within(1500, [&] { return h.resets > 0; }));
+    CHECK(within(1000, [] { const auto s = readStatus(); return s && s->settingsPending; }));
+    sleepMs(500);
+    CHECK(h.resets == 1);  // asked once, not nagged
+
+    // The light kind of restart: same driver object, new buffers.
+    Long a, b, preferred, c;
+    double rate = 0;
+    CHECK(d->stop() == ASE_OK);
+    CHECK(!readStatus());
+    CHECK(d->disposeBuffers() == ASE_OK);
+    CHECK(d->getBufferSize(&a, &b, &preferred, &c) == ASE_OK && preferred == 64);
+    CHECK(d->getSampleRate(&rate) == ASE_OK && rate == 96000);
+
+    // A device that is gone is an error the host sees, never a silent switch to another one.
+    change([](Settings& s) { s.renderDevice = "missing"; });
+    char why[124] = {};
+    CHECK(d->getChannels(&a, &b) == ASE_NotPresent);
+    d->getErrorMessage(why);
+    CHECK(!std::strcmp(why, "No such device"));
+    CHECK(!h.create(d, 1, {0}, {0}));
+    change([](Settings& s) { s.renderDevice.clear(); });
+    CHECK(d->getChannels(&a, &b) == ASE_OK && a == 2 && b == 2);
+
+    // What the host chose survives a change of something else.
+    CHECK(d->setSampleRate(44100) == ASE_OK);
+    change([](Settings& s) { s.lead = 0.5; });
+    CHECK(d->getChannels(&a, &b) == ASE_OK);
+    CHECK(d->getSampleRate(&rate) == ASE_OK && rate == 44100);
+    d->Release();
+    CHECK(Driver::liveObjects() == 0);
+}
+
+// ASIO asks hosts to leave the message before they restart the driver. Not all of them do.
+void resetInsideMessage() {
+    // On the thread that delivers the message.
+    IASIO* d = newLiveDriver();
+    Host h;
+    std::atomic<bool> done{false};
+    h.onReset = [&] {
+        CHECK(d->stop() == ASE_OK);
+        CHECK(d->disposeBuffers() == ASE_OK);
+        CHECK(h.create(d, 32, {0}, {0}));
+        CHECK(d->start() == ASE_OK);
+        done = true;
+    };
+    CHECK(h.create(d, 1, {0}, {0}));
+    CHECK(d->start() == ASE_OK);
+    change([](Settings& s) { s.lead = 0.5; });
+    CHECK(within(2000, [&] { return done.load(); }));
+    CHECK(within(2000, [] { const auto s = readStatus(); return s && s->blockFrames == 32 && !s->settingsPending; }));
+
+    // On another thread, while the message waits for it.
+    done = false;
+    std::atomic<bool> asked{false};
+    h.onReset = [&] {
+        asked = true;
+        CHECK(within(2000, [&] { return done.load(); }));
+    };
+    CHECK(d->disposeBuffers() == ASE_OK);
+    CHECK(h.create(d, 1, {0}, {0}));
+    CHECK(d->start() == ASE_OK);
+    change([](Settings& s) { s.lead = 0.75; });
+    CHECK(within(2000, [&] { return asked.load(); }));
+    CHECK(d->stop() == ASE_OK);
+    done = true;
+    CHECK(within(1000, [] { return Driver::liveObjects() == 1; }));
+
+    // And releasing it for good.
+    done = false;
+    h.onReset = [&] {
+        CHECK(d->Release() == 0);
+        done = true;
+    };
+    CHECK(d->disposeBuffers() == ASE_OK);
+    CHECK(h.create(d, 1, {0}, {0}));
+    CHECK(d->start() == ASE_OK);
+    change([](Settings& s) { s.lead = 1; });
+    CHECK(within(2000, [&] { return done.load(); }));
+    CHECK(within(1000, [] { return Driver::liveObjects() == 0; }));
+}
+
 void lifecycle() {
     IASIO* d = newDriver();
     Host h;
@@ -187,17 +315,26 @@ void lifecycle() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const char* only = argc > 1 ? argv[1] : nullptr;
-    const auto wants = [&](const char* n) { return !only || !std::strcmp(only, n); };
-    if (wants("contract")) contract();
-    if (wants("loopback")) {
-        loopback(1, 48000);
-        loopback(1, 192000);
-        loopback(7, 48000);
-        loopback(64, 48000);
-        loopback(512, 48000);
-    }
-    if (wants("output_ready")) outputReadyFromAnotherThread();
-    if (wants("lifecycle")) lifecycle();
+    const struct {
+        const char* name;
+        void (*run)();
+    } cases[] = {
+        {"contract", contract},
+        {"loopback", [] {
+            loopback(1, 48000);
+            loopback(1, 192000);
+            loopback(7, 48000);
+            loopback(64, 48000);
+            loopback(512, 48000);
+        }},
+        {"output_ready", outputReadyFromAnotherThread},
+        {"lifecycle", lifecycle},
+        {"settings_change", settingsChange},
+        {"reset_inside_message", resetInsideMessage},
+    };
+    int ran = 0;
+    for (const auto& c : cases)
+        if (argc < 2 || !std::strcmp(argv[1], c.name)) c.run(), ++ran;
+    CHECK(ran > 0);
     return testResult("driver_test");
 }

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace hyperasio {
 
@@ -28,7 +29,10 @@ SampleType asioType(SampleFormat f) {
 
 }  // namespace
 
-Driver::Driver(Settings settings, DeviceFactory factory) : settings_(std::move(settings)), factory_(factory) { ++live_; }
+Driver::Driver(Settings settings, DeviceFactory factory, SettingsSource source)
+    : settings_(std::move(settings)), factory_(factory), source_(source) {
+    ++live_;
+}
 
 Driver::~Driver() {
     haltThreads();
@@ -75,13 +79,22 @@ Bool Driver::init(void*) {
     }
     TickClock::calibrate();
     (void)rt::systemNs();  // establishes the clock offset now rather than on the audio thread
+    initialized_ = true;
+    if (source_) settings_ = source_();
+    rate_ = settings_.sampleRate;
+    return connectDevice() ? True : False;
+}
+
+// Finds the device the settings ask for.
+bool Driver::connectDevice() {
+    device_.reset();  // first, in case the new one shares its hardware
+    state_ = State::Loaded;
     std::string why;
     device_ = factory_(settings_, why);
     if (!device_) {
         fail(ASE_NotPresent, why);
-        return False;
+        return false;
     }
-    rate_ = settings_.sampleRate;
     if (!device_->supportsRate(rate_)) {
         for (double r : {48000.0, 44100.0, 96000.0, 192000.0, 88200.0, 176400.0, 32000.0, 16000.0}) {
             if (device_->supportsRate(r)) {
@@ -92,7 +105,18 @@ Bool Driver::init(void*) {
     }
     blockFrames_ = static_cast<Long>(settings_.preferredBuffer);
     state_ = State::Initialized;
-    return True;
+    return true;
+}
+
+// Applies settings that were changed since. Hosts restart their audio in different ways: some load
+// the driver anew, others only drop the buffers and ask again, which is when this gets called.
+void Driver::refreshSettings() {
+    if (!source_ || !initialized_ || state_ > State::Initialized) return;
+    Settings now = source_();
+    if (now == settings_) return;
+    if (now.sampleRate != settings_.sampleRate) rate_ = now.sampleRate;
+    settings_ = std::move(now);
+    connectDevice();
 }
 
 void Driver::getDriverName(char* name) { std::snprintf(name, 32, "%s", kDriverName); }
@@ -102,6 +126,7 @@ void Driver::getErrorMessage(char* string) { std::snprintf(string, 124, "%s", er
 Error Driver::getChannels(Long* numInputChannels, Long* numOutputChannels) {
     if (!numInputChannels || !numOutputChannels) return ASE_InvalidParameter;
     *numInputChannels = *numOutputChannels = 0;
+    refreshSettings();
     if (!device_) return ASE_NotPresent;
     *numInputChannels = static_cast<Long>(device_->caps().inputs);
     *numOutputChannels = static_cast<Long>(device_->caps().outputs);
@@ -110,6 +135,7 @@ Error Driver::getChannels(Long* numInputChannels, Long* numOutputChannels) {
 
 Error Driver::getBufferSize(Long* minSize, Long* maxSize, Long* preferredSize, Long* granularity) {
     if (!minSize || !maxSize || !preferredSize || !granularity) return ASE_InvalidParameter;
+    refreshSettings();
     if (!device_) return ASE_NotPresent;
     *minSize = 1;
     *maxSize = kMaxBlock;
@@ -326,6 +352,7 @@ Error Driver::disposeBuffers() {
     bufferMemory_ = {};
     callbacks_ = {};
     state_ = State::Initialized;
+    refreshSettings();
     return ASE_OK;
 }
 
@@ -345,10 +372,13 @@ Error Driver::start() {
     std::string why;
     if (!device_->start(why)) return fail(ASE_HWMalfunction, why);
     stopAudio_ = false;
-    stopNotifier_ = false;
+    notifier_ = std::make_shared<Notifier>();
+    notifier_->message = callbacks_.asioMessage;
+    notifier_->epoch = engine_.stats.latencyEpoch.load();
+    notifier_->seen = settings_;
     state_ = State::Running;
     audio_ = std::thread([this] { audioThread(); });
-    notifier_ = std::thread([this] { notifierThread(); });
+    notifierThread_ = std::thread(&Driver::runNotifier, this, notifier_);
     return ASE_OK;
 }
 
@@ -369,12 +399,20 @@ Error Driver::stop() {
 void Driver::haltThreads() {
     stopAudio_ = true;
     if (audio_.joinable()) audio_.join();
+    if (!notifier_) return;
+    bool delivering;
     {
-        std::lock_guard lock(notifierMutex_);
-        stopNotifier_ = true;
+        std::lock_guard lock(notifier_->mutex);
+        notifier_->stop = true;
+        delivering = notifier_->delivering;
     }
-    notifierWake_.notify_all();
-    if (notifier_.joinable()) notifier_.join();
+    notifier_->wake.notify_all();
+    if (delivering)
+        notifierThread_.detach();
+    else
+        notifierThread_.join();
+    notifier_.reset();
+    withdrawStatus();
 }
 
 void Driver::audioThread() {
@@ -389,26 +427,63 @@ void Driver::audioThread() {
 
 // Hosts may do anything in response to a message, including things that take milliseconds, so
 // messages never come from the audio thread.
-void Driver::notifierThread() {
-    std::uint32_t epoch = engine_.stats.latencyEpoch.load();
-    std::uint64_t late = 0;
-    bool stalled = false;
-    std::unique_lock lock(notifierMutex_);
-    while (!notifierWake_.wait_for(lock, std::chrono::milliseconds(50), [this] { return stopNotifier_; })) {
-        lock.unlock();
-        const std::uint32_t e = engine_.stats.latencyEpoch.load(std::memory_order_relaxed);
-        if (e != epoch) {
-            epoch = e;
-            if (wantsLatencyChange_) hostMessage(kLatenciesChanged);
+void Driver::runNotifier(Driver* driver, std::shared_ptr<Notifier> n) {
+    ++live_;  // keeps the DLL loaded while this code runs
+    for (;;) {
+        {
+            std::unique_lock lock(n->mutex);
+            if (n->wake.wait_for(lock, std::chrono::milliseconds(50), [&] { return n->stop; })) break;
         }
-        const std::uint64_t l = engine_.stats.late.load(std::memory_order_relaxed);
-        if (l > late && wantsOverload_) hostMessage(kOverload);
-        late = l;
-        const bool s = engine_.stats.deviceStalled.load(std::memory_order_relaxed);
-        if (s && !stalled && wantsReset_) hostMessage(kResetRequest);
-        stalled = s;
-        lock.lock();
+        if (!driver->notify(*n)) break;
     }
+    --live_;
+}
+
+// False if the host stopped the driver meanwhile. The Driver may then no longer exist.
+bool Driver::deliver(Notifier& n, Long selector) {
+    {
+        std::lock_guard lock(n.mutex);
+        if (n.stop) return false;
+        n.delivering = true;
+    }
+    n.message(selector, 0, nullptr, nullptr);
+    std::lock_guard lock(n.mutex);
+    n.delivering = false;
+    return !n.stop;
+}
+
+bool Driver::notify(Notifier& n) {
+    const std::uint32_t epoch = engine_.stats.latencyEpoch.load(std::memory_order_relaxed);
+    if (std::exchange(n.epoch, epoch) != epoch && wantsLatencyChange_ && !deliver(n, kLatenciesChanged)) return false;
+
+    const std::uint64_t late = engine_.stats.late.load(std::memory_order_relaxed);
+    if (std::exchange(n.late, late) < late && wantsOverload_ && !deliver(n, kOverload)) return false;
+
+    const bool stalled = engine_.stats.deviceStalled.load(std::memory_order_relaxed);
+    if (!std::exchange(n.stalled, stalled) && stalled && wantsReset_ && !deliver(n, kResetRequest)) return false;
+
+    if (++n.tick % 4 != 0) return true;
+    if (source_) {
+        // The same twice in a row, so as not to act on settings that are still being written.
+        Settings now = source_();
+        const bool settled = now == n.seen;
+        n.seen = std::move(now);
+        const bool pending = settled ? n.seen != settings_ : n.settingsPending;
+        if (!std::exchange(n.settingsPending, pending) && pending && wantsReset_ && !deliver(n, kResetRequest)) return false;
+    }
+
+    LiveStatus live{};
+    copyText(live.device, device_->caps().name);
+    live.rate = rate_;
+    live.lead = engine_.stats.lead.load(std::memory_order_relaxed);
+    live.blocks = engine_.stats.blocks.load(std::memory_order_relaxed);
+    live.late = late;
+    live.blockFrames = static_cast<std::uint32_t>(blockFrames_);
+    live.inputLatency = inSlots_.empty() ? 0 : inputLatency();
+    live.outputLatency = outSlots_.empty() ? 0 : outputLatency();
+    live.settingsPending = n.settingsPending;
+    publishStatus(live);
+    return true;
 }
 
 Long Driver::hostMessage(Long selector, Long value) {
@@ -491,22 +566,30 @@ Error Driver::future(Long selector, void* opt) {
 
 Error Driver::controlPanel() {
 #if defined(_WIN32)
-    HyperStats s{};
-    fillStats(s);
-    char text[1024];
-    std::snprintf(text, sizeof text,
-                  "Device:\t%s\nSample rate:\t%.0f Hz\nBlock:\t%ld samples\nLead:\t%.2f samples\n"
-                  "Input / output latency:\t%u / %u samples\nLate blocks:\t%llu of %llu\n\n"
-                  "Settings are string values in HKEY_CURRENT_USER\\Software\\HYPER-ASIO and can be changed with "
-                  "\"hyperasioctl set <name> <value>\".",
-                  device_ ? device_->caps().name.c_str() : "none", rate_, static_cast<long>(blockFrames_), s.leadSamples,
-                  inputLatency(), outputLatency(), static_cast<unsigned long long>(s.lateBlocks),
-                  static_cast<unsigned long long>(s.blocks));
-    MessageBoxA(GetActiveWindow(), text, kDriverName, MB_OK | MB_ICONINFORMATION);
-    return ASE_OK;
-#else
-    return ASE_NotPresent;
+    // The panel is a program of its own, so it works the same without a host. It is installed next
+    // to the DLL this code is in.
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<const wchar_t*>(&Driver::processWithTime), &self);
+    wchar_t path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        const std::wstring folder(path, std::wstring(path).find_last_of(L'\\') + 1);
+        const std::wstring panel = folder + kPanelProgram;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof startup;
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(panel.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, folder.c_str(), &startup, &process)) {
+            AllowSetForegroundWindow(process.dwProcessId);
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+            return ASE_OK;
+        }
+    }
+    MessageBoxW(GetActiveWindow(), L"hyperasio-panel.exe was not found. It has to be in the same folder as hyperasio.dll.",
+                L"HYPER-ASIO", MB_OK | MB_ICONWARNING);
 #endif
+    return ASE_NotPresent;
 }
 
 }  // namespace hyperasio

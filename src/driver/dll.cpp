@@ -37,7 +37,7 @@ public:
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
         try {
-            auto* driver = new Driver(loadSettings(), &createDevice);
+            auto* driver = new Driver(loadSettings(), &createDevice, &loadSettings);
             const HRESULT hr = driver->QueryInterface(iid, out);
             driver->Release();
             return hr;
