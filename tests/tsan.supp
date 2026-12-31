@@ -1,0 +1,10 @@
+# TSAN_OPTIONS=suppressions=tests/tsan.supp, in a build with -g (inlined functions need it to match)
+#
+# The engine and the hardware share the DMA ring without synchronization: the engine writes a frame
+# just before the fetch and must be allowed to lose that race. Only races with the simulated
+# hardware on one side are silenced; the driver's own threads are still checked against each other.
+race:hyperasio::SimDma::doFetch
+race:hyperasio::SimDma::doDeliver
+#
+# driver_test output_ready can still report its worker against pushBlock: that is a host that missed
+# its deadline, whose buffer goes out as it is. Instrumentation slows the test enough to cause it.
