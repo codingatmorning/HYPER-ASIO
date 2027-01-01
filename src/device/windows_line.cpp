@@ -175,6 +175,7 @@ public:
         pacing_.reset(endpoint_.render, layout_, rate_, TickClock::ticksPerSecond(), jitter_);
         ResetEvent(event_);
         periodStart_ = 0;
+        unheld_ = kUnheld;
         if (SUCCEEDED(hr) && endpoint_.render) {
             const std::uint32_t n = exclusive_ ? bufferFrames_ : level_;
             BYTE* data = nullptr;
@@ -210,9 +211,9 @@ public:
     }
 
     void stop() override {
-        running_ = false;
         if (!pump_.joinable()) return;
         client_->Stop();  // first, or the device would run dry for a moment
+        running_ = false;
         SetEvent(event_);
         pump_.join();
     }
@@ -222,6 +223,7 @@ public:
 private:
     static constexpr double kSpare = 1e-3;  // seconds between copying a period and it being played
 
+    static constexpr int kUnheld = 6;  // periods copied at once after the start
     static constexpr double kWander = 60e-6;  // what is left of the jitter of the wake-ups
 
     // Sets the allowances, given by how many seconds periods have come too early and too late.
@@ -381,6 +383,13 @@ private:
         }
         const auto sincePeriodStart = [&](std::uint64_t t) { return static_cast<double>(t - periodStart_) * TickClock::nsPerTick(); };
         const double wait = holdNs_, waited = sincePeriodStart(woken);
+        const std::uint64_t planned = periodStart_ + static_cast<std::uint64_t>(wait / TickClock::nsPerTick());
+        // Right after the start, one late wake-up is all there is to go by. The engine does not play
+        // yet, so nothing is lost by copying too early.
+        if (unheld_ > 0) {
+            --unheld_;
+            return planned;
+        }
         if (waited < wait) rt::sleepNs(static_cast<std::uint64_t>(wait - waited));
 
         // Almost too late three times within a few seconds, or once in the trial run: this computer
@@ -391,7 +400,7 @@ private:
             nearMisses_ = 0;
             holdNs_ = std::max(0.0, wait - 0.5 * kSpare * 1e9);
         }
-        return periodStart_ + static_cast<std::uint64_t>(wait / TickClock::nsPerTick());
+        return planned;
     }
 
     // Copies between the ring and a buffer of Windows, which may be on both sides of the ring's end.
@@ -488,6 +497,7 @@ private:
     std::uint64_t periodStart_ = 0;  // ticks, like the next one
     double leastLate_ = 0;
     int wakeUps_ = 0;
+    int unheld_ = 0;
 
     double jitter_ = 0;  // seconds
     bool trial_ = false;

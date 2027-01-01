@@ -30,6 +30,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Tells avoidAudioCores() which core the next audio thread will take, before it exists. `core` is as
+// in ThreadOptions.
+void announceAudioCore(int core);
+
 #if defined(_WIN32)
 // Keeps the calling thread off the cores that audio threads spin on, where it would either wait for
 // them or hold them up. Cheap enough to call every time such a thread wakes up.

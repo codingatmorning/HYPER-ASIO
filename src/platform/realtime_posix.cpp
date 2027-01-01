@@ -76,6 +76,8 @@ RealtimeScope::~RealtimeScope() {
 int RealtimeScope::core() const { return impl_->core; }
 bool RealtimeScope::elevated() const { return impl_->elevated; }
 
+void announceAudioCore(int) {}
+
 unsigned coreCount() { return static_cast<unsigned>(sysconf(_SC_NPROCESSORS_ONLN)); }
 
 void sleepNs(std::uint64_t ns) {

@@ -33,9 +33,10 @@ callback that needs longer makes the lead grow, unless you turn that off.
 |---|---|---|
 | Works with | Sound hardware that can share its buffer and that nothing else is using | Every device in the Windows sound settings, such as USB and Bluetooth headsets |
 | How | As described above | Windows passes the audio on in periods. In exclusive mode they are as short as the device allows, often 3 ms. If that does not work, the audio goes through the Windows mixer |
-| Delay, in and out together | 1 to 2 ms, mostly in the converters | About 10 ms in exclusive mode, 12 ms through a mixer with short periods, 40 to 50 ms through others |
+| Delay, in and out together | 1 to 3 ms, mostly in the converters | About 10 ms in exclusive mode, 12 ms through a mixer with short periods, 40 to 70 ms through others |
 
-These figures are for 48 kHz and come from simulated devices; **Test** shows yours.
+These figures are for 48 kHz. Those for direct access are an estimate, the others were measured with
+simulated devices. **Test** shows yours.
 
 The lists in the control panel contain both; the second kind ends in "through Windows". The same device
 can appear in both ways.
@@ -195,13 +196,18 @@ timing exact and repeatable:
 | Input to output, 1-sample block, ideal hardware | 2 samples |
 | 144 combinations of block size, FIFO, position step and counter type | no sample lost or repeated |
 | Input and output clocks 500 ppm apart | corrected, no late block |
-| Periods from Windows, arriving up to 0.4 ms late | no sample lost or repeated |
+| Periods from Windows, arriving up to 0.4 ms late | no sample lost or repeated after the first second |
 
 The driver DLL was also registered, loaded and streamed under Wine, including by PortAudio built with
 Steinberg's SDK. Direct access passed against a fake kernel driver, and access through Windows against a
 fake audio service that enforces the rules of exclusive mode. Shared mode also ran against Wine's own
-audio service, with a playback device looped back to a recording device. Both were found, and of 188,000
-samples in four seconds 6 were lost with a 1-sample buffer and 1 with 64.
+audio service, with a playback device looped back to a recording device. Both were found and the signal
+came back. At 48 kHz, between 0 and 100 of 188,000 samples were lost per run. At 44.1 kHz losses could not
+be counted, because the conversion changes the samples.
+
+In exclusive mode against the fake service, about half of the one-second runs had a dropout of one or more
+periods. Threads under Wine often wake up later than the 1 ms the driver keeps in reserve. Whether real
+Windows does better has not been measured.
 
 A test operates the control panel's real window: choosing devices, typing sizes, invalid input, applying,
 and the test button. Installing, opening the panel from a host and changing the buffer size during

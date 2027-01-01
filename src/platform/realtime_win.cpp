@@ -103,12 +103,17 @@ HANDLE threadTimer() {
 }  // namespace
 
 namespace {
-std::atomic<DWORD_PTR> g_audioCores{0};
+std::atomic<DWORD_PTR> g_audioCores{0}, g_nextCore{0};
+}
+
+void announceAudioCore(int core) {
+    if (core < 0) core = pickCore();
+    g_nextCore = core >= 0 && core < static_cast<int>(8 * sizeof(DWORD_PTR)) ? DWORD_PTR{1} << core : 0;
 }
 
 void avoidAudioCores() {
     thread_local DWORD_PTR avoided = 0;
-    const DWORD_PTR audio = g_audioCores.load(std::memory_order_relaxed);
+    const DWORD_PTR audio = g_audioCores.load(std::memory_order_relaxed) | g_nextCore.load(std::memory_order_relaxed);
     if (audio == avoided) return;
     avoided = audio;
     DWORD_PTR process = 0, system = 0;

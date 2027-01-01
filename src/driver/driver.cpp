@@ -370,6 +370,8 @@ Error Driver::start() {
     time_.timeInfo.flags = kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
 
     std::string why;
+    // The device may have threads of its own, which would otherwise wait on the core being taken.
+    rt::announceAudioCore(settings_.core);
     if (!device_->start(why)) return fail(ASE_HWMalfunction, why);
     stopAudio_ = false;
     notifier_ = std::make_shared<Notifier>();
