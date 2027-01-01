@@ -202,8 +202,9 @@ The driver DLL was also registered, loaded and streamed under Wine, including by
 Steinberg's SDK. Direct access passed against a fake kernel driver, and access through Windows against a
 fake audio service that enforces the rules of exclusive mode. Shared mode also ran against Wine's own
 audio service, with a playback device looped back to a recording device. Both were found and the signal
-came back. At 48 kHz, between 0 and 100 of 188,000 samples were lost per run. At 44.1 kHz losses could not
-be counted, because the conversion changes the samples.
+came back. At 48 kHz nearly all runs lost between 0 and 100 samples. One lost 17 %: the driver judges how
+regular a device is in a short trial before each start, and does not correct that while playing. Starting
+again helps. At other rates losses could not be counted, because the conversion changes the samples.
 
 In exclusive mode against the fake service, about half of the one-second runs had a dropout of one or more
 periods. Threads under Wine often wake up later than the 1 ms the driver keeps in reserve. Whether real
