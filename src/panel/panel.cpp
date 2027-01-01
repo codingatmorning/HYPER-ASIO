@@ -106,6 +106,10 @@ private:
                 // Windows sends several of these while a device settles.
                 if (w == DBT_DEVNODES_CHANGED) SetTimer(window_, kDevicesTimer, 700, nullptr);
                 return TRUE;
+            case WM_ACTIVATE:
+                // The default devices may have been changed in the meantime.
+                if (LOWORD(w) != WA_INACTIVE) SetTimer(window_, kDevicesTimer, 200, nullptr);
+                return FALSE;
             case WM_DESTROY: tester_.stop(); return FALSE;
             default: (void)l; return FALSE;
         }
@@ -150,6 +154,7 @@ private:
                 return changed();
             case IDC_TEST: return tester_.running() ? stopTest() : startTest();
             case IDC_INSTALL: return install();
+            case IDC_REPORT: return copyReport();
             case IDC_DEFAULTS:
                 shown_ = {};
                 fill();
@@ -166,7 +171,9 @@ private:
         if (id == kStatusTimer) return showStatus();
         KillTimer(window_, id);
         if (id == kDevicesTimer) {
-            devices_ = hardware_.list();
+            auto now = hardware_.list();
+            if (now == devices_) return;  // leaves an open list alone
+            devices_ = std::move(now);
             fillOutputs();
             fillInputs();
             fillRates();
@@ -337,6 +344,37 @@ private:
             MessageBoxW(window_, add ? L"The driver could not be installed." : L"The driver could not be removed.", L"HYPER-ASIO",
                         MB_OK | MB_ICONERROR);
         showInstallation();
+    }
+
+    // ---- report ---------------------------------------------------------------------------------
+
+    void copyReport() {
+        const HCURSOR old = SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32514 /* IDC_WAIT */)));
+        std::string text;
+        for (const char c : hardware_.report()) text += c == '\n' ? std::string("\r\n") : std::string(1, c);
+        SetCursor(old);
+        const bool ok = toClipboard(text);
+        MessageBoxW(window_,
+                    ok ? L"A list of this computer's audio devices is now in the clipboard. Paste it where you ask for help.\n\n"
+                         L"It holds the names and types of these devices, the Windows version and the settings."
+                       : L"The clipboard is in use by another program. Try again.",
+                    L"HYPER-ASIO", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+    }
+
+    bool toClipboard(const std::string& text) const {
+        const int n = MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, nullptr, 0);
+        const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(n) * sizeof(wchar_t));
+        if (!memory) return false;
+        MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, static_cast<wchar_t*>(GlobalLock(memory)), n);
+        GlobalUnlock(memory);
+        if (OpenClipboard(window_)) {
+            EmptyClipboard();
+            const bool taken = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+            CloseClipboard();
+            if (taken) return true;  // the memory is Windows' now
+        }
+        GlobalFree(memory);
+        return false;
     }
 
     // ---- controls -------------------------------------------------------------------------------

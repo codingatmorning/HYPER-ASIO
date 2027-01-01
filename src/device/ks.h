@@ -71,13 +71,14 @@ struct Filter {
     std::wstring path;
     std::wstring deviceInstance;  // filters of one piece of hardware share it, and its clock
     std::string name;
+    bool realtime = true;  // registered as real-time capable, which not every driver bothers to do
 };
 
 // Everything the backend asks of the kernel. Errors are Win32 codes.
 class Transport {
 public:
     virtual ~Transport() = default;
-    virtual std::vector<Filter> filters() = 0;  // WaveRT filters present in the system
+    virtual std::vector<Filter> filters() = 0;  // all audio filters present in the system
     virtual HANDLE openFilter(const std::wstring& path, DWORD& error) = 0;
     virtual DWORD createPin(HANDLE filter, KSPIN_CONNECT* connect, HANDLE& pin) = 0;
     virtual DWORD property(HANDLE object, const void* request, ULONG requestSize, void* value, ULONG valueSize,

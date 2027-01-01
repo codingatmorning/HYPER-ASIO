@@ -3,6 +3,7 @@
 // Opening a WaveRT pin through kernel streaming maps the audio controller's own cyclic DMA buffer,
 // and usually its position register, into this process. After that the hardware is just memory: no
 // system call, no mixer, no kernel transition between the host's callback and the converter.
+// Not every device has such pins. Those that do not are reached through Windows instead.
 #if defined(_WIN32)
 
 #include <algorithm>
@@ -13,14 +14,13 @@
 #include <cstring>
 #include <map>
 
-#include "device/factory.h"
 #include "device/ks_transport.h"
 
 namespace hyperasio {
 
-namespace {
-
 using namespace ks;
+
+namespace {
 
 constexpr GUID kAudioLoopback{0x8f42c0b2, 0x91ce, 0x4bcf, {0x9c, 0xcd, 0x0e, 0x59, 0x90, 0x37, 0xab, 0x35}};
 constexpr GUID kKeywordDetector{0x3817e0b8, 0xdf58, 0x4375, {0xb6, 0x69, 0xc4, 0x96, 0x34, 0x33, 0x1f, 0x9d}};
@@ -102,6 +102,8 @@ struct PinInfo {
     std::vector<KSDATARANGE_AUDIO> ranges;
 };
 
+}  // namespace
+
 class FilterHandle {
 public:
     FilterHandle(Transport& t, Filter f) : t_(&t), info(std::move(f)) {}
@@ -118,26 +120,41 @@ public:
 
     HANDLE get() const { return h_; }
 
-    // The streaming pins of this filter, i.e. those a client can connect to and send PCM through.
-    std::vector<PinInfo> pins() const {
-        std::vector<PinInfo> found;
+    // Looks for streaming pins, i.e. those a client can connect to and send PCM through, that can map
+    // their buffer. `log` learns about the others.
+    void findPins(std::string& log) {
+        pins.clear();
         ULONG count = 0;
-        if (!pinValue(0, KSPROPERTY_PIN_CTYPES, count)) return found;
+        if (!pinValue(0, KSPROPERTY_PIN_CTYPES, count)) return void(log += " no pins");
         for (ULONG id = 0; id < std::min(count, 256ul); ++id) {
             KSPIN_COMMUNICATION comm{};
             KSPIN_DATAFLOW flow{};
             if (!pinValue(id, KSPROPERTY_PIN_COMMUNICATION, comm) || !pinValue(id, KSPROPERTY_PIN_DATAFLOW, flow)) continue;
             if (comm != KSPIN_COMMUNICATION_SINK && comm != KSPIN_COMMUNICATION_BOTH) continue;
-            GUID category{};
-            if (pinValue(id, KSPROPERTY_PIN_CATEGORY, category) && (category == kAudioLoopback || category == kKeywordDetector))
-                continue;
             PinInfo p;
             p.id = id;
             p.render = flow == KSPIN_DATAFLOW_IN;
+            log += " [" + std::to_string(id) + (p.render ? " out" : " in");
+            GUID category{};
+            if (pinValue(id, KSPROPERTY_PIN_CATEGORY, category) && (category == kAudioLoopback || category == kKeywordDetector)) {
+                log += " special]";
+                continue;
+            }
+            if (!canMap(id)) {
+                log += " not real-time]";
+                continue;
+            }
             readRanges(p);
-            if (!p.ranges.empty()) found.push_back(std::move(p));
+            log += p.ranges.empty() ? " no PCM]" : " " + std::to_string(p.maxChannels) + " ch" + (inUse(id) ? " in use]" : "]");
+            if (!p.ranges.empty()) pins.push_back(std::move(p));
         }
-        return found;
+    }
+
+    std::uint32_t channels(bool render) const {
+        std::uint32_t n = 0;
+        for (const PinInfo& p : pins)
+            if (p.render == render) n = std::max(n, p.maxChannels);
+        return n;
     }
 
     bool inUse(ULONG id) const {
@@ -177,17 +194,38 @@ private:
         return t_->property(h_, &request, sizeof request, &value, sizeof value, nullptr) == ERROR_SUCCESS;
     }
 
-    void readRanges(PinInfo& pin) const {
+    // A KSMULTIPLE_ITEM and what follows it; empty if the driver does not answer.
+    std::vector<ULONGLONG> pinList(ULONG id, ULONG property, ULONG& size) const {
         KSP_PIN request{};
-        request.Property = makeProperty(KSPROPSETID_Pin, KSPROPERTY_PIN_DATARANGES, KSPROPERTY_TYPE_GET);
-        request.PinId = pin.id;
-        ULONG size = 0;
+        request.Property = makeProperty(KSPROPSETID_Pin, property, KSPROPERTY_TYPE_GET);
+        request.PinId = id;
+        size = 0;
         t_->property(h_, &request, sizeof request, nullptr, 0, &size);  // fails with ERROR_MORE_DATA
-        if (size < sizeof(KSMULTIPLE_ITEM) || size > (1u << 20)) return;
+        if (size < sizeof(KSMULTIPLE_ITEM) || size > (1u << 20)) return {};
         std::vector<ULONGLONG> storage((size + 7) / 8);
-        auto* bytes = reinterpret_cast<const unsigned char*>(storage.data());
-        if (t_->property(h_, &request, sizeof request, storage.data(), size, &size) != ERROR_SUCCESS) return;
+        if (t_->property(h_, &request, sizeof request, storage.data(), size, &size) != ERROR_SUCCESS) return {};
+        return storage;
+    }
 
+    // Looped streaming is the interface of pins that share their buffer. If the driver does not list
+    // its interfaces, how it is registered has to do.
+    bool canMap(ULONG id) const {
+        ULONG size = 0;
+        const std::vector<ULONGLONG> storage = pinList(id, KSPROPERTY_PIN_INTERFACES, size);
+        if (storage.empty()) return info.realtime;
+        const auto* list = reinterpret_cast<const KSMULTIPLE_ITEM*>(storage.data());
+        const auto* item = reinterpret_cast<const KSIDENTIFIER*>(list + 1);
+        const std::size_t count = std::min<std::size_t>(list->Count, (size - sizeof *list) / sizeof *item);
+        return std::any_of(item, item + count, [](const KSIDENTIFIER& i) {
+            return i.Set == GUID(KSINTERFACESETID_Standard) && i.Id == KSINTERFACE_STANDARD_LOOPED_STREAMING;
+        });
+    }
+
+    void readRanges(PinInfo& pin) const {
+        ULONG size = 0;
+        const std::vector<ULONGLONG> storage = pinList(pin.id, KSPROPERTY_PIN_DATARANGES, size);
+        if (storage.empty()) return;
+        const auto* bytes = reinterpret_cast<const unsigned char*>(storage.data());
         const auto* list = reinterpret_cast<const KSMULTIPLE_ITEM*>(bytes);
         std::size_t at = sizeof(KSMULTIPLE_ITEM);
         for (ULONG i = 0; i < list->Count && at + sizeof(KSDATARANGE) <= size; ++i) {
@@ -216,24 +254,31 @@ private:
 
 public:
     Filter info;
+    std::vector<PinInfo> pins;
 };
 
-// One direction of the device.
-class Pin {
+namespace {
+
+class Pin final : public Line {
 public:
-    Pin(Transport& t, std::shared_ptr<FilterHandle> filter, PinInfo info, PinFormat format)
-        : t_(&t), filter_(std::move(filter)), info_(std::move(info)), format_(format) {}
-    ~Pin() { close(); }
+    Pin(Transport& t, std::string name, std::shared_ptr<FilterHandle> filter, PinInfo info, PinFormat format)
+        : t_(&t), name_(std::move(name)), filter_(std::move(filter)), info_(std::move(info)), format_(format) {}
+    ~Pin() override { close(); }
     Pin(const Pin&) = delete;
     Pin& operator=(const Pin&) = delete;
 
-    const PinFormat& format() const { return format_; }
-    const DmaStream& stream() const { return stream_; }
-    bool accepts(double rate) const { return filter_->accepts(info_, format_, rate); }
+    const std::string& name() const override { return name_; }
+    std::uint32_t channels() const override { return format_.channels; }
+    SampleFormat format() const override { return format_.choice.format; }
+    const DmaStream& stream() const override { return stream_; }
+    bool accepts(double rate) override {
+        return rate >= 8000 && rate <= 768000 && rate == std::floor(rate) && filter_->accepts(info_, format_, rate);
+    }
 
-    bool open(double rate, std::uint32_t ringFrames, std::string& error) {
+    bool open(double rate, std::uint32_t ringFrames, std::string& error) override {
         close();
         if (!connect(rate, error)) return false;
+        rate_ = rate;
 
         const std::uint32_t frameBytes = format_.channels * format_.choice.container / 8;
         RtBufferRequest ask{};
@@ -279,13 +324,13 @@ public:
             stream_.position.reg64 = reg.width == 64;
             stream_.registerStep = std::clamp<std::uint32_t>(reg.accuracy / frameBytes, 1, stream_.ringFrames / 8);
         } else {
-            stream_.position.poll = &Pin::pollPosition;
-            stream_.position.ctx = this;
+            pollInstead();
         }
         return true;
     }
 
-    void close() {
+    void close() override {
+        proven_ = false;
         if (!pin_) return;
         setState(KSSTATE_STOP);
         t_->close(pin_);  // unmaps buffer and register
@@ -294,7 +339,7 @@ public:
     }
 
     // Everything slow happens here, so that run() starts both directions almost together.
-    bool prepare(std::string& error) {
+    bool prepare(std::string& error) override {
         if (info_.render) std::memset(stream_.ring, 0, std::size_t{stream_.ringFrames} * stream_.frameBytes);
         flushDmaWrites();
         DWORD e = setState(KSSTATE_ACQUIRE);
@@ -303,13 +348,26 @@ public:
         return e == ERROR_SUCCESS;
     }
 
-    bool run(std::string& error) {
+    bool run(std::string& error) override {
         const DWORD e = setState(KSSTATE_RUN);
         if (e != ERROR_SUCCESS) error = describe("The audio device did not start", e);
         return e == ERROR_SUCCESS;
     }
 
-    void stop() {
+    // The first time, makes sure that the position moves at the right speed. Everything else depends
+    // on it, and a driver that gets it wrong would otherwise just stay silent.
+    bool settle(std::string& error) override {
+        if (proven_) return true;
+        proven_ = advances();
+        if (!proven_ && stream_.position.reg) {
+            pollInstead();
+            proven_ = advances();
+        }
+        if (!proven_) error = "The device opened, but does not report its position. Choose its \"through Windows\" entry instead.";
+        return proven_;
+    }
+
+    void stop() override {
         if (!pin_) return;
         setState(KSSTATE_PAUSE);
         setState(KSSTATE_ACQUIRE);
@@ -317,6 +375,39 @@ public:
     }
 
 private:
+    void pollInstead() {
+        stream_.position = {};
+        stream_.position.poll = &Pin::pollPosition;
+        stream_.position.ctx = this;
+        stream_.registerStep = 1;
+    }
+
+    bool advances() {
+        const std::uint64_t ring = std::uint64_t{stream_.ringFrames} * stream_.frameBytes;
+        const double second = TickClock::ticksPerSecond();
+        std::uint64_t raw = stream_.position.read(), moved = 0;
+        const std::uint64_t begin = TickClock::now();
+        std::uint64_t first = 0, last = 0;
+        for (;;) {
+            const std::uint64_t now = TickClock::now(), next = stream_.position.read();
+            if (!first && static_cast<double>(now - begin) > 0.5 * second) return false;  // time for a codec to power up
+            if (first && static_cast<double>(now - first) > 0.03 * second) break;
+            const std::uint64_t step = next >= raw ? next - raw : next + ring - raw % ring;
+            if (step == 0 || (next < raw && step > ring / 2)) {  // or a small step back
+                cpuRelax();
+                continue;
+            }
+            raw = next;
+            last = now;
+            if (first)
+                moved += step;
+            else
+                first = now;
+        }
+        const double speed = static_cast<double>(moved) / stream_.frameBytes * second / std::max(1.0, static_cast<double>(last - first));
+        return speed > 0.7 * rate_ && speed < 1.3 * rate_;
+    }
+
     bool connect(double rate, std::string& error) {
         WithFormat<KSPIN_CONNECT> c;
         std::memset(&c, 0, sizeof c);
@@ -332,7 +423,7 @@ private:
         DWORD e = t_->createPin(filter_->get(), &c.header, pin_);
         if (e == ERROR_SUCCESS) return true;
         if (filter_->inUse(info_.id))
-            error = "The audio device is in use by Windows or another program. Close it or pick another device for Windows sounds.";
+            error = "The device is in use by another program. Close that, or choose the device's \"through Windows\" entry.";
         else
             error = describe("The audio device could not be opened", e);
         return false;
@@ -353,175 +444,59 @@ private:
     }
 
     Transport* t_;
+    const std::string name_;
     std::shared_ptr<FilterHandle> filter_;
     PinInfo info_;
     PinFormat format_;
+    double rate_ = 0;
     HANDLE pin_ = nullptr;
     DmaStream stream_;
     std::uint64_t lastOffset_ = 0;
-};
-
-bool contains(const std::string& text, const std::string& part) {
-    const auto same = [](char a, char b) {
-        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-    };
-    return std::search(text.begin(), text.end(), part.begin(), part.end(), same) != text.end();
-}
-
-// Two identical devices would share a name, so later ones get a number.
-std::vector<Filter> namedFilters(Transport& t) {
-    std::vector<Filter> filters = t.filters();
-    std::map<std::string, int> seen;
-    for (Filter& f : filters)
-        if (const int n = ++seen[f.name]; n > 1) f.name += " #" + std::to_string(n);
-    return filters;
-}
-
-struct Match {
-    std::shared_ptr<FilterHandle> filter;
-    PinInfo pin;
-    PinFormat format;
-};
-
-// The first pin in the wanted direction, on a filter whose name and hardware match, that takes a
-// format the driver can use.
-bool findPin(Transport& t, bool render, const std::string& name, const std::wstring& instance, double rate, Match& match,
-             std::string& error) {
-    DWORD lastError = ERROR_SUCCESS;
-    std::vector<Filter> filters = namedFilters(t);
-    // A full name means that very device, even if another one's name contains it.
-    const bool exact = std::any_of(filters.begin(), filters.end(), [&](const Filter& f) { return f.name == name; });
-    for (Filter& f : filters) {
-        if (!name.empty() && (exact ? f.name != name : !contains(f.name, name))) continue;
-        if (!instance.empty() && f.deviceInstance != instance) continue;
-        auto filter = std::make_shared<FilterHandle>(t, std::move(f));
-        if (!filter->open(lastError)) continue;
-        const std::vector<PinInfo> pins = filter->pins();
-        // A capture pin next to render pins is a loopback of the output, not an input.
-        const bool renders = std::any_of(pins.begin(), pins.end(), [](const PinInfo& p) { return p.render; });
-        if (!render && renders) continue;
-        for (const PinInfo& pin : pins) {
-            if (pin.render != render) continue;
-            for (double r : {rate, 48000.0, 44100.0})
-                for (std::uint32_t channels : {pin.maxChannels, 2u, 1u})
-                    for (const FormatChoice& choice : kFormats) {
-                        const PinFormat format{choice, channels};
-                        if (channels == 0 || channels > pin.maxChannels || !filter->accepts(pin, format, r)) continue;
-                        match = {filter, pin, format};
-                        return true;
-                    }
-        }
-    }
-    error = std::string("No WaveRT ") + (render ? "output" : "input") + " device" + (name.empty() ? "" : " matching \"" + name + "\"") +
-            " was found";
-    if (lastError != ERROR_SUCCESS) error = describe(error.c_str(), lastError);
-    return false;
-}
-
-class WaveRtDevice final : public Device {
-public:
-    WaveRtDevice(std::unique_ptr<Pin> in, std::unique_ptr<Pin> out, std::string name) : in_(std::move(in)), out_(std::move(out)) {
-        caps_.name = std::move(name);
-        if (in_) caps_.inputs = in_->format().channels, caps_.inputFormat = in_->format().choice.format;
-        if (out_) caps_.outputs = out_->format().channels, caps_.outputFormat = out_->format().choice.format;
-    }
-
-    const DeviceCaps& caps() const override { return caps_; }
-
-    bool supportsRate(double rate) override {
-        if (rate < 8000 || rate > 768000 || rate != std::floor(rate)) return false;
-        return (!in_ || in_->accepts(rate)) && (!out_ || out_->accepts(rate));
-    }
-
-    bool open(double rate, bool useInput, bool useOutput, std::uint32_t minRingFrames, std::string& error) override {
-        close();
-        if (useOutput && !out_->open(rate, minRingFrames, error)) return false;
-        if (useInput && !in_->open(rate, minRingFrames, error)) {
-            close();
-            return false;
-        }
-        useIn_ = useInput;
-        useOut_ = useOutput;
-        return true;
-    }
-
-    void close() override {
-        if (in_) in_->close();
-        if (out_) out_->close();
-        useIn_ = useOut_ = false;
-    }
-
-    bool start(std::string& error) override {
-        const bool ok = (!useOut_ || out_->prepare(error)) && (!useIn_ || in_->prepare(error)) &&  //
-                        (!useIn_ || in_->run(error)) && (!useOut_ || out_->run(error));
-        if (!ok) stop();
-        return ok;
-    }
-
-    void stop() override {
-        if (useOut_) out_->stop();
-        if (useIn_) in_->stop();
-    }
-
-    const DmaStream& input() const override { return in_ && useIn_ ? in_->stream() : none_; }
-    const DmaStream& output() const override { return out_ && useOut_ ? out_->stream() : none_; }
-
-private:
-    DeviceCaps caps_;
-    std::unique_ptr<Pin> in_, out_;
-    DmaStream none_;
-    bool useIn_ = false, useOut_ = false;
+    bool proven_ = false;
 };
 
 }  // namespace
 
-std::unique_ptr<Device> createWaveRtDevice(Transport& t, const Settings& s, std::string& error) {
-    Match out, in;
-    std::unique_ptr<Pin> outPin, inPin;
-    const bool wantOut = s.renderDevice != "none";
-    if (wantOut) {
-        if (!findPin(t, true, s.renderDevice, L"", s.sampleRate, out, error)) return nullptr;
-        outPin = std::make_unique<Pin>(t, out.filter, out.pin, out.format);
+std::vector<DirectDevice> directDevices(Transport& t, std::string* log) {
+    std::vector<DirectDevice> found;
+    std::map<std::string, int> seen;
+    for (Filter& f : t.filters()) {
+        const std::string name = f.name;
+        std::string notes;
+        DirectDevice d;
+        d.path = f.path;
+        d.hardware = f.deviceInstance;
+        d.filter = std::make_shared<FilterHandle>(t, std::move(f));
+        DWORD error = ERROR_SUCCESS;
+        if (d.filter->open(error))
+            d.filter->findPins(notes);
+        else
+            notes = describe(" cannot be opened", error);
+        if (log) *log += "  " + name + (d.filter->info.realtime ? " (real-time):" : ":") + notes + "\n";
+        d.inputs = d.filter->channels(false);
+        d.outputs = d.filter->channels(true);
+        if (!d.inputs && !d.outputs) continue;
+        // Two identical devices would share a name, so later ones get a number.
+        const int n = ++seen[name];
+        d.name = n > 1 ? name + " #" + std::to_string(n) : name;
+        found.push_back(std::move(d));
     }
-    if (s.captureDevice != "none") {
-        // By default the input on the same hardware, because it shares the output's clock.
-        const bool byName = !s.captureDevice.empty();
-        const std::wstring instance = byName || !wantOut ? std::wstring() : out.filter->info.deviceInstance;
-        if (findPin(t, false, s.captureDevice, instance, s.sampleRate, in, error))
-            inPin = std::make_unique<Pin>(t, in.filter, in.pin, in.format);
-        else if (byName || !wantOut)
-            return nullptr;
-    }
-    if (!inPin && !outPin) {
-        error = "Both the output and the input device are switched off in the settings";
-        return nullptr;
-    }
-    std::string name = outPin ? out.filter->info.name : in.filter->info.name;
-    return std::make_unique<WaveRtDevice>(std::move(inPin), std::move(outPin), std::move(name));
+    return found;
 }
 
-std::vector<DeviceDescription> listWaveRtDevices(Transport& t) {
-    std::vector<DeviceDescription> list;
-    for (Filter& f : namedFilters(t)) {
-        DeviceDescription d;
-        d.name = f.name;
-        FilterHandle filter(t, std::move(f));
-        DWORD error = 0;
-        if (filter.open(error))
-            for (const PinInfo& p : filter.pins()) {
-                auto& n = p.render ? d.outputs : d.inputs;
-                n = std::max(n, p.maxChannels);
-            }
-        if (d.outputs) d.inputs = 0;
-        if (d.inputs || d.outputs) list.push_back(std::move(d));
+std::unique_ptr<Line> createDirectLine(Transport& t, const DirectDevice& d, bool render, double rate, bool onlyIfFree) {
+    for (const PinInfo& pin : d.filter->pins) {
+        if (pin.render != render || (onlyIfFree && d.filter->inUse(pin.id))) continue;
+        for (double r : {rate, 48000.0, 44100.0})
+            for (std::uint32_t channels : {pin.maxChannels, 2u, 1u})
+                for (const FormatChoice& choice : kFormats) {
+                    const PinFormat format{choice, channels};
+                    if (channels == 0 || channels > pin.maxChannels || !d.filter->accepts(pin, format, r)) continue;
+                    return std::make_unique<Pin>(t, d.name, d.filter, pin, format);
+                }
     }
-    return list;
+    return nullptr;
 }
-
-std::unique_ptr<Device> createWaveRtDevice(const Settings& s, std::string& error) {
-    return createWaveRtDevice(systemTransport(), s, error);
-}
-std::vector<DeviceDescription> listWaveRtDevices() { return listWaveRtDevices(systemTransport()); }
 
 }  // namespace hyperasio
 

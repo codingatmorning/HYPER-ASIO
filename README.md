@@ -4,9 +4,9 @@ A Windows ASIO driver built for one thing: the shortest possible time between a 
 the converter. It offers buffer sizes from **1 sample** and commits each block a **fraction of a
 sample** (0.1 by default) before the hardware reads it.
 
-> **Status:** the engine, the ASIO interface and the installer are tested, but only against
-> simulated hardware. The part that talks to real sound cards has never run on a real Windows
-> machine. See [What has been tested](#what-has-been-tested).
+> **Status:** tested against simulated hardware and under Wine, not yet confirmed on a real Windows
+> machine. The first version did not find the devices of a real PC; this one reaches them in a second
+> way as well. See [What has been tested](#what-has-been-tested).
 
 ## How a 0.1-sample buffer works
 
@@ -26,6 +26,26 @@ at least a full buffer. HYPER-ASIO works differently:
 
 At 48 kHz a lead of 0.1 samples is 2 µs. Everything the host computes has to fit into the lead, so a
 callback that needs longer makes the lead grow, unless you turn that off.
+
+### Two ways to a device
+
+| | Directly | Through Windows |
+|---|---|---|
+| Works with | Sound hardware that can share its buffer and that nothing else is using | Every device in the Windows sound settings, such as USB and Bluetooth headsets |
+| How | As described above | Windows passes the audio on in periods. In exclusive mode they are as short as the device allows, often 3 ms. If that does not work, the audio goes through the Windows mixer |
+| Delay, in and out together | 1 to 2 ms, mostly in the converters | About 10 ms in exclusive mode, 12 ms through a mixer with short periods, 40 to 50 ms through others |
+
+These figures are for 48 kHz and come from simulated devices; **Test** shows yours.
+
+The lists in the control panel contain both; the second kind ends in "through Windows". The same device
+can appear in both ways.
+
+**Automatic** takes the devices that are the default in Windows: directly if they allow it and are free,
+through Windows if not. If a direct device opens but does not work, the driver changes to the other way by
+itself. A device you chose by name is never replaced; you get an error instead.
+
+The host can still use 1-sample buffers through Windows, but the periods then make up nearly all of the
+delay.
 
 ### What limits it in practice
 
@@ -72,8 +92,17 @@ your ASIO programs.
 The same button removes the driver again. Without the panel, `regsvr32 hyperasio.dll` and
 `regsvr32 /u hyperasio.dll` do the same from an administrator prompt.
 
-The driver needs the sound card to itself. In the Windows sound settings, choose a different device
-for normal playback, or close everything that is playing.
+While the driver uses a device directly or in exclusive mode, other programs cannot play through it.
+
+### If a device is missing
+
+- Devices that Windows itself does not show, or shows as disabled, are not available here either. Check the
+  Windows sound settings first.
+- If recording fails, allow desktop apps to use the microphone in the Windows privacy settings.
+- A 64-bit driver is visible only to 64-bit programs.
+- **Copy report** in the control panel puts a description of all audio devices into the clipboard, with the
+  reason why each can or cannot be used directly. Paste it into a bug report. Serial numbers of USB devices
+  are left out.
 
 ## Control panel
 
@@ -81,7 +110,7 @@ Open `hyperasio-panel.exe`, or use the ASIO settings button of your audio progra
 
 | | |
 |---|---|
-| **Output**, **Input** | The devices to use. By default the first output and the input on the same card |
+| **Output**, **Input** | The devices to use. By default the ones that are the default in Windows |
 | **Sample rate** | What the chosen devices support. Programs may pick another one |
 | **Buffer size** | 1 sample by default, up to 4096 |
 | **Safety margin** | How early a buffer is handed to the hardware, as a fraction of it: the lead described above |
@@ -89,6 +118,7 @@ Open `hyperasio-panel.exe`, or use the ASIO settings button of your audio progra
 | **Audio core** | The CPU the audio thread runs on |
 | **Let it sleep** | Saves power when buffers are several milliseconds long. No effect on small ones |
 | **Test** | Plays silence with the settings as shown, applied or not, and reports delay and dropouts |
+| **Copy report** | Copies a description of the audio devices, for finding out why one is missing |
 
 There is little reason to raise the buffer size: it adds its full length to the delay, while the margin
 adds only what is needed. It helps with programs that cannot handle tens of thousands of callbacks a
@@ -109,6 +139,10 @@ hyperasioctl list
 ```
 
 ```bash
+hyperasioctl report
+```
+
+```bash
 hyperasioctl test 1 48000
 ```
 
@@ -121,8 +155,8 @@ Settings are stored in `HKEY_CURRENT_USER\Software\HYPER-ASIO`. An environment v
 
 | Name | Default | Meaning |
 |---|---|---|
-| `RenderDevice` | first found | Output device: its name, part of it, or `none` |
-| `CaptureDevice` | same card | Input device: its name, part of it, or `none` |
+| `RenderDevice` | Windows default | Output device: its name, part of it, or `none` |
+| `CaptureDevice` | Windows default | Input device: its name, part of it, or `none` |
 | `SampleRate` | 48000 | Rate until the host chooses one |
 | `PreferredBuffer` | 1 | Buffer size suggested to the host (1 to 4096) |
 | `Lead` | 0.1 | Safety margin, as a fraction of the buffer (0 to 4) |
@@ -130,12 +164,14 @@ Settings are stored in `HKEY_CURRENT_USER\Software\HYPER-ASIO`. An environment v
 | `MaxLead` | 64 | Limit for that, in samples |
 | `Core` | -1 | CPU for the audio thread; -1 picks one |
 | `AllowSleep` | 1 | Sleep between buffers that are several milliseconds long |
-| `Backend` | `wavert` | `sim` replaces the hardware with a simulated loopback device |
+| `Backend` | `auto` | `wavert` uses direct access only, `windows` only the other way, `sim` a simulated loopback device |
 
 Hosts can read and set the margin directly through `future()`; see
 [`hyper_ext.h`](include/hyperasio/hyper_ext.h).
 
 ## Optimizations
+
+For direct access, where they count:
 
 - No system calls, locks, allocations or virtual calls between input and output
 - Output is taken the moment the callback returns, not at the next buffer switch
@@ -159,9 +195,13 @@ timing exact and repeatable:
 | Input to output, 1-sample block, ideal hardware | 2 samples |
 | 144 combinations of block size, FIFO, position step and counter type | no sample lost or repeated |
 | Input and output clocks 500 ppm apart | corrected, no late block |
+| Periods from Windows, arriving up to 0.4 ms late | no sample lost or repeated |
 
 The driver DLL was also registered, loaded and streamed under Wine, including by PortAudio built with
-Steinberg's SDK. The WaveRT code passed against a fake kernel driver.
+Steinberg's SDK. Direct access passed against a fake kernel driver, and access through Windows against a
+fake audio service that enforces the rules of exclusive mode. Shared mode also ran against Wine's own
+audio service, with a playback device looped back to a recording device. Both were found, and of 188,000
+samples in four seconds 6 were lost with a 1-sample buffer and 1 with 64.
 
 A test operates the control panel's real window: choosing devices, typing sizes, invalid input, applying,
 and the test button. Installing, opening the panel from a host and changing the buffer size during
@@ -179,8 +219,8 @@ playback were also tried with separate programs under Wine.
 These use simulated hardware, so they leave out FIFO and converters. Late blocks are audible clicks:
 on this VM no setting was free of them. A real PC should do better, but that has not been measured.
 
-**Not tested:** real sound cards, real Windows, Visual Studio, and running the 32-bit build (it
-compiles).
+**Not tested:** real sound cards, real Windows, exclusive mode on anything but the fake service, Visual
+Studio, and running the 32-bit build (it compiles).
 
 To run the tests on Linux:
 
@@ -196,7 +236,7 @@ They need at least four idle cores, because the real-time tests spin on fixed on
 |---|---|
 | `include/hyperasio` | ASIO binary interface, extensions |
 | `src/core` | Engine, position model, copy routines |
-| `src/device` | WaveRT access and the simulated device |
+| `src/device` | Direct access (WaveRT), access through Windows (WASAPI), the choice between them, the simulated device |
 | `src/driver` | ASIO interface, COM server, settings |
 | `src/panel` | Control panel |
 | `src/platform` | Thread priority, affinity, memory locking |

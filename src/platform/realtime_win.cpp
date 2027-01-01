@@ -102,6 +102,20 @@ HANDLE threadTimer() {
 
 }  // namespace
 
+namespace {
+std::atomic<DWORD_PTR> g_audioCores{0};
+}
+
+void avoidAudioCores() {
+    thread_local DWORD_PTR avoided = 0;
+    const DWORD_PTR audio = g_audioCores.load(std::memory_order_relaxed);
+    if (audio == avoided) return;
+    avoided = audio;
+    DWORD_PTR process = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) return;
+    SetThreadAffinityMask(GetCurrentThread(), process & ~audio ? process & ~audio : process);
+}
+
 struct RealtimeScope::Impl {
     HANDLE thread = GetCurrentThread();
     int oldPriority = THREAD_PRIORITY_NORMAL;
@@ -119,6 +133,7 @@ RealtimeScope::RealtimeScope(const ThreadOptions& options) : impl_(std::make_uni
     if (s.core >= 0 && s.core < static_cast<int>(8 * sizeof(DWORD_PTR)))
         s.oldAffinity = SetThreadAffinityMask(s.thread, DWORD_PTR{1} << s.core);
     if (!s.oldAffinity) s.core = -1;
+    if (s.core >= 0) g_audioCores |= DWORD_PTR{1} << s.core;
 
     // MMCSS is right for threads that sleep and wrong for ones that spin: it reserves part of every
     // period for other work and drops a thread that never yields to a low priority to enforce it.
@@ -142,6 +157,7 @@ RealtimeScope::~RealtimeScope() {
     Impl& s = *impl_;
     if (s.mmcss) AvRevertMmThreadCharacteristics(s.mmcss);
     SetThreadPriority(s.thread, s.oldPriority);
+    if (s.core >= 0) g_audioCores &= ~(DWORD_PTR{1} << s.core);
     if (s.oldAffinity) SetThreadAffinityMask(s.thread, s.oldAffinity);
 }
 

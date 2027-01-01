@@ -14,5 +14,5 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
             return 0;
         }
     }
-    return panel::run(instance, {&listWaveRtDevices, &createDevice});
+    return panel::run(instance, {&listDevices, &createDevice, &deviceReport});
 }

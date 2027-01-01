@@ -19,16 +19,19 @@ namespace {
 constexpr char kTestKey[] = "Software\\HYPER-ASIO-Test";
 
 std::vector<DeviceDescription> devices() {
-    const auto device = [](const char* name, std::uint32_t in, std::uint32_t out) {
+    const auto device = [](const char* name, std::uint32_t in, std::uint32_t out, bool automatic = false) {
         DeviceDescription d;
         d.name = name;
         d.inputs = in;
         d.outputs = out;
+        d.automaticInput = automatic && in;
+        d.automaticOutput = automatic && out;
         return d;
     };
-    return {device("Studio Interface / Line Out 1-8", 0, 8), device("Studio Interface / Line In 1-8", 8, 0),
+    return {device("Studio Interface / Line Out 1-8", 0, 8, true), device("Studio Interface / Line In 1-8", 8, 0),
             device("Broken Card", 0, 2), device("Realtek High Definition Audio / Speakers", 0, 2),
-            device("Realtek High Definition Audio / Microphone", 2, 0)};
+            device("Realtek High Definition Audio / Microphone", 2, 0, true),
+            device("Headset (USB Audio) through Windows", 0, 2)};
 }
 
 // Any device but one works like the simulated one.
@@ -38,7 +41,9 @@ std::unique_ptr<Device> create(const Settings& s, std::string& error) {
     return nullptr;
 }
 
-constexpr panel::Hardware kHardware{&devices, &create};
+std::string report() { return "first line\nsecond line\n"; }
+
+constexpr panel::Hardware kHardware{&devices, &create, &report};
 
 bool within(int ms, const std::function<bool()>& f) {
     for (; ms > 0 && !f(); ms -= 20) Sleep(20);
@@ -105,6 +110,7 @@ private:
 void changeEverything() {
     User u;
     CHECK(u.text(IDC_OUTPUT) == "Automatic - Studio Interface / Line Out 1-8");
+    CHECK(u.text(IDC_INPUT) == "Automatic - Realtek High Definition Audio / Microphone");
     CHECK(u.text(IDC_BUFFER) == "1" && u.text(IDC_MARGIN) == "0.1" && u.text(IDC_RATE) == "48000 Hz");
     CHECK(!u.enabled(IDC_APPLY));
 
@@ -173,6 +179,25 @@ void shownAgain() {
     CHECK(loadSettings() == before);
 }
 
+std::wstring clipboard() {
+    std::wstring text;
+    if (!within(1000, [] { return OpenClipboard(nullptr) != FALSE; })) return text;
+    if (const HANDLE memory = GetClipboardData(CF_UNICODETEXT)) {
+        text = static_cast<const wchar_t*>(GlobalLock(memory));
+        GlobalUnlock(memory);
+    }
+    CloseClipboard();
+    return text;
+}
+
+void reportButton() {
+    User u;
+    CHECK(u.complaint(IDC_REPORT).find("clipboard") != std::string::npos);
+    CHECK(clipboard() == L"first line\r\nsecond line\r\n");
+    u.click(IDCANCEL);
+    CHECK(u.gone());
+}
+
 void testButton() {
     User u;
     const auto status = [&](const char* part) { return [&u, part] { return u.text(IDC_STATUS).find(part) != std::string::npos; }; };
@@ -214,6 +239,7 @@ int main(int argc, char** argv) {
     RegDeleteTreeA(HKEY_CURRENT_USER, kTestKey);
     changeEverything();
     shownAgain();
+    reportButton();
     testButton();
     RegDeleteTreeA(HKEY_CURRENT_USER, kTestKey);
     return testResult("panel_test");

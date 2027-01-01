@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(HyperAsio VERSION 1.0 LANGUAGES CXX)
+project(HyperAsio VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,6 +31,7 @@ endif()
 
 add_library(hyperasio_core STATIC
   src/core/cpu.cpp
+  src/device/convert.cpp
   src/device/factory.cpp
   src/device/sim_device.cpp
   src/driver/driver.cpp
@@ -38,6 +39,7 @@ add_library(hyperasio_core STATIC
   src/driver/status.cpp)
 set_target_properties(hyperasio_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(hyperasio_core PUBLIC hyperasio_flags)
+target_compile_definitions(hyperasio_core PRIVATE HYPERASIO_VERSION="${PROJECT_VERSION}")
 
 add_library(hyperasio_panel_model STATIC src/panel/model.cpp)
 target_link_libraries(hyperasio_panel_model PUBLIC hyperasio_core)
@@ -45,8 +47,11 @@ target_link_libraries(hyperasio_panel_model PUBLIC hyperasio_core)
 if(WIN32)
   target_compile_definitions(hyperasio_flags INTERFACE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
   target_sources(hyperasio_core PRIVATE
+    src/device/hardware.cpp
     src/device/ks_transport.cpp
     src/device/wavert_device.cpp
+    src/device/windows_audio.cpp
+    src/device/windows_line.cpp
     src/platform/realtime_win.cpp)
   target_link_libraries(hyperasio_core PUBLIC avrt winmm setupapi ksuser ole32 advapi32 user32 uuid)
   if(MINGW)
@@ -93,6 +98,9 @@ if(HYPERASIO_TESTS)
   hyperasio_test(frame_copy_test)
   add_test(NAME frame_copy COMMAND frame_copy_test)
 
+  hyperasio_test(paced_ring_test)
+  add_test(NAME paced_ring COMMAND paced_ring_test)
+
   hyperasio_test(panel_model_test)
   target_link_libraries(panel_model_test PRIVATE hyperasio_panel_model)
   add_test(NAME panel_model COMMAND panel_model_test)
@@ -114,13 +122,16 @@ if(HYPERASIO_TESTS)
   if(WIN32)
     hyperasio_test(wavert_test)
     add_test(NAME wavert COMMAND wavert_test)
+    hyperasio_test(hardware_test)
+    add_test(NAME hardware.choice COMMAND hardware_test choice)
+    add_test(NAME hardware.stream COMMAND hardware_test stream)
     hyperasio_test(dll_test)
     add_test(NAME dll COMMAND dll_test $<TARGET_FILE:hyperasio>)
     hyperasio_test(panel_test)
     target_sources(panel_test PRIVATE ${panel_resources})
     target_link_libraries(panel_test PRIVATE hyperasio_panel_window)
     add_test(NAME panel COMMAND panel_test)
-    set_tests_properties(wavert dll panel PROPERTIES RUN_SERIAL ON)
+    set_tests_properties(wavert hardware.choice hardware.stream dll panel PROPERTIES RUN_SERIAL ON)
   endif()
 
   add_executable(latency_bench bench/latency_bench.cpp)

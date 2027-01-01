@@ -9,24 +9,27 @@ using namespace hyperasio::panel;
 
 namespace {
 
-DeviceDescription device(const char* name, std::uint32_t in, std::uint32_t out) {
+DeviceDescription device(const char* name, std::uint32_t in, std::uint32_t out, bool automatic = false) {
     DeviceDescription d;
     d.name = name;
     d.inputs = in;
     d.outputs = out;
+    d.automaticInput = automatic && in;
+    d.automaticOutput = automatic && out;
     return d;
 }
-const std::vector<DeviceDescription> kDevices{device("Mic", 1, 0), device("Speakers 2", 0, 8), device("Speakers", 0, 2),
-                                              device("Line In", 4, 0)};
+const std::vector<DeviceDescription> kDevices{device("Mic", 1, 0), device("Speakers 2", 0, 8), device("Speakers", 0, 2, true),
+                                              device("Line In", 4, 0, true)};
 
 const Choice& selected(const Choices& c) { return c.items.at(c.selected); }
 
 void devices() {
     Settings s;
-    CHECK(selected(outputChoices(kDevices, s)).label == "Automatic - Speakers 2");
+    CHECK(selected(outputChoices(kDevices, s)).label == "Automatic - Speakers");
     CHECK(outputChoices(kDevices, s).items.size() == 5 && inputChoices(kDevices, s).items.size() == 4);
-    CHECK(selected(inputChoices(kDevices, s)).label == "Same device as the output");
+    CHECK(selected(inputChoices(kDevices, s)).label == "Automatic - Line In");
     CHECK(outputChoices({}, s).items[0].label == "Automatic - no device found");
+    CHECK(inputChoices({}, s).items[0].label == "Automatic - no device found");
 
     // Every choice survives being stored and shown again.
     for (const Choice& o : outputChoices(kDevices, s).items) {
@@ -57,8 +60,8 @@ void devices() {
     chooseInput(s, "");
     CHECK(s.captureDevice == "mic");
     chooseOutput(s, kNone);
-    CHECK(s.backend == "wavert" && s.renderDevice == "none");
-    CHECK(inputChoices(kDevices, s).items[0].label == "Automatic");
+    CHECK(s.backend == "auto" && s.renderDevice == "none");
+    CHECK(inputChoices(kDevices, s).items[0].label == "Automatic - Line In");
 }
 
 struct FixedRates final : Device {

@@ -15,7 +15,8 @@ namespace {
 
 int usage() {
     std::puts(
-        "hyperasioctl list                       show the WaveRT devices that can be used\n"
+        "hyperasioctl list                       show the devices that can be used\n"
+        "hyperasioctl report                     describe all audio devices, to find out why one is missing\n"
         "hyperasioctl show                       show the current settings\n"
         "hyperasioctl set <name> <value>         change one (Backend, RenderDevice, CaptureDevice, SampleRate,\n"
         "                                        PreferredBuffer, Lead, Adaptive, MaxLead, Core, AllowSleep)\n"
@@ -24,10 +25,12 @@ int usage() {
 }
 
 int list() {
-    const auto devices = listWaveRtDevices();
-    if (devices.empty()) std::puts("No WaveRT audio device found.");
-    for (const DeviceDescription& d : devices)
-        std::printf("%-8s %u channels  %s\n", d.outputs ? "render" : "capture", d.outputs ? d.outputs : d.inputs, d.name.c_str());
+    const auto devices = listDevices();
+    for (const DeviceDescription& d : devices) {
+        if (d.outputs) std::printf("%s output  %2u channels  %s\n", d.automaticOutput ? "*" : " ", d.outputs, d.name.c_str());
+        if (d.inputs) std::printf("%s input   %2u channels  %s\n", d.automaticInput ? "*" : " ", d.inputs, d.name.c_str());
+    }
+    std::puts(devices.empty() ? "No audio device found. \"hyperasioctl report\" tells more." : "* used unless you choose another one");
     return devices.empty() ? 1 : 0;
 }
 
@@ -121,6 +124,10 @@ int test(Long block, double rate, int seconds) {
 int main(int argc, char** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "list") return list();
+    if (cmd == "report") {
+        std::printf("%s", deviceReport().c_str());
+        return 0;
+    }
     if (cmd == "show") return show();
     if (cmd == "set" && argc == 4) return set(argv[2], argv[3]);
     if (cmd == "test") {

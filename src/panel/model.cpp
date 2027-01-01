@@ -32,6 +32,13 @@ void select(Choices& c, std::size_t firstDevice, std::size_t endDevice, const st
     c.selected = endDevice;
 }
 
+// What the driver would take by itself.
+std::string automatic(const std::vector<DeviceDescription>& devices, bool DeviceDescription::*chosen) {
+    for (const DeviceDescription& d : devices)
+        if (d.*chosen) return "Automatic - " + d.name;
+    return "Automatic - no device found";
+}
+
 std::string thousands(std::uint64_t n) {
     std::string s = std::to_string(n);
     for (std::size_t i = s.size(); i > 3; i -= 3) s.insert(i - 3, ",");
@@ -44,15 +51,11 @@ std::string samples(double n) { return formatNumber(n) + (n == 1 ? " sample" : "
 
 Choices outputChoices(const std::vector<DeviceDescription>& devices, const Settings& s) {
     Choices c;
-    c.items.push_back({"Automatic", ""});
+    c.items.push_back({automatic(devices, &DeviceDescription::automaticOutput), ""});
     const std::size_t first = c.items.size();
-    for (const DeviceDescription& d : devices) {
-        if (!d.outputs) continue;
-        if (c.items.size() == first) c.items[0].label += " - " + d.name;
-        c.items.push_back({withChannels(d.name, d.outputs), d.name});
-    }
+    for (const DeviceDescription& d : devices)
+        if (d.outputs) c.items.push_back({withChannels(d.name, d.outputs), d.name});
     const std::size_t end = c.items.size();
-    if (end == first) c.items[0].label += " - no device found";
     c.items.push_back({"No output", kNone});
     c.items.push_back({"Simulated device (for testing, no sound)", kSimulated});
     select(c, first, end, isSimulated(s) ? kSimulated : s.renderDevice);
@@ -65,7 +68,7 @@ Choices inputChoices(const std::vector<DeviceDescription>& devices, const Settin
         c.items.push_back({"The simulated output, looped back", s.captureDevice});
         return c;
     }
-    c.items.push_back({s.renderDevice == kNone ? "Automatic" : "Same device as the output", ""});
+    c.items.push_back({automatic(devices, &DeviceDescription::automaticInput), ""});
     const std::size_t first = c.items.size();
     for (const DeviceDescription& d : devices)
         if (d.inputs) c.items.push_back({withChannels(d.name, d.inputs), d.name});

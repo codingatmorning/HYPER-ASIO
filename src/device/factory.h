@@ -16,8 +16,9 @@ std::unique_ptr<Device> createDevice(const Settings& settings, std::string& erro
 std::unique_ptr<Device> createSimDevice();
 
 #if defined(_WIN32)
-std::unique_ptr<Device> createWaveRtDevice(const Settings& settings, std::string& error);
-std::vector<DeviceDescription> listWaveRtDevices();
+std::vector<DeviceDescription> listDevices();
+// Everything about this computer's audio devices that helps to find out why one does not show up.
+std::string deviceReport();
 #endif
 
 }  // namespace hyperasio

@@ -22,7 +22,7 @@ namespace hyperasio {
 // {E1C1D5DB-6BF9-4054-8F83-ED1CA4B43CE0}. ASIO hosts use the class id as the interface id too.
 inline constexpr GUID CLSID_HyperAsio{0xe1c1d5db, 0x6bf9, 0x4054, {0x8f, 0x83, 0xed, 0x1c, 0xa4, 0xb4, 0x3c, 0xe0}};
 inline constexpr char kDriverName[] = "HYPER-ASIO";
-inline constexpr asio::Long kDriverVersion = 1;
+inline constexpr asio::Long kDriverVersion = 2;
 inline constexpr asio::Long kMaxBlock = kMaxBuffer;
 inline constexpr wchar_t kPanelProgram[] = L"hyperasio-panel.exe";
 

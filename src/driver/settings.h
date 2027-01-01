@@ -12,9 +12,9 @@ inline constexpr double kMaxLeadBlocks = 4.0;  // blocks
 inline constexpr double kMaxLeadLimit = 4096.0;  // samples
 
 struct Settings {
-    std::string backend = "wavert";  // "wavert" or "sim"
-    std::string renderDevice;        // device name or part of it; empty: first one found; "none": off
-    std::string captureDevice;       // same; empty: the one belonging to the render device
+    std::string backend = "auto";  // or only "wavert" (direct), only "windows", or "sim"
+    std::string renderDevice;      // device name or part of it; empty: the Windows default; "none": off
+    std::string captureDevice;     // same
     double sampleRate = 48000.0;
     long preferredBuffer = 1;
     double lead = 0.1;     // how long before its fetch a block is committed, in blocks

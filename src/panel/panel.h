@@ -3,6 +3,7 @@
 
 #if defined(_WIN32)
 
+#include <string>
 #include <vector>
 
 #include "core/device.h"
@@ -16,6 +17,7 @@ inline constexpr wchar_t kWindowClass[] = L"HyperAsioPanel";
 struct Hardware {
     std::vector<DeviceDescription> (*list)();
     Driver::DeviceFactory create;
+    std::string (*report)();  // text for whoever has to find out why a device is missing
 };
 
 // Shows the window and returns when it is closed.

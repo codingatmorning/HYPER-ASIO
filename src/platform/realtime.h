@@ -30,6 +30,12 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+#if defined(_WIN32)
+// Keeps the calling thread off the cores that audio threads spin on, where it would either wait for
+// them or hold them up. Cheap enough to call every time such a thread wakes up.
+void avoidAudioCores();
+#endif
+
 unsigned coreCount();
 void sleepNs(std::uint64_t ns);
 

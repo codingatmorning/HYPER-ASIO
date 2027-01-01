@@ -219,6 +219,7 @@ public:
         N_ = cfg.blockFrames;
         hasIn_ = static_cast<bool>(in);
         hasOut_ = static_cast<bool>(out);
+        wander_ = (hasIn_ ? in.wanderFrames : 0.0) + (hasOut_ ? out.wanderFrames : 0.0);
         inStream_ = in;
         outStream_ = out;
         inPlan_ = {inSlots, inCount, in.ring, in.ringFrames, in.frameBytes, N_};
@@ -402,7 +403,7 @@ private:
             out_.poll();
             outNext_ = out_.pos();
             if (hasIn_) {
-                outNext_ += static_cast<std::uint64_t>(std::max(0.0, std::ceil(lead_ - duplexSlack())));
+                outNext_ += static_cast<std::uint64_t>(std::max(0.0, std::ceil(lead_ + wander_ / 2 - duplexSlack())));
             } else {
                 const double past = out_.model.framesPast(Clock::now(), out_.pos());
                 outNext_ += static_cast<std::uint64_t>(std::ceil(std::max(0.0, past) + safety_ + lead_));
@@ -434,13 +435,14 @@ private:
     static void clearFrames(std::byte* dst, std::size_t n) { std::memset(dst, 0, n); }
 
     // Capture and render on separate crystals drift apart by a sample every few seconds. Slack
-    // normally lies in [lead, lead + 1); correct by one frame when it leaves that range.
+    // normally lies in [lead, lead + 1); correct by one frame when it leaves that range. Positions
+    // that are estimates move a little against each other without drifting, which needs more room.
     HYPER_NOINLINE void correctDrift() {
         const double slack = duplexSlack();
         if (slack < 0.5 * lead_)
             slip(static_cast<std::int64_t>(std::ceil(lead_ - slack)));
-        else if (slack > lead_ + 1.1)
-            slip(-static_cast<std::int64_t>(std::floor(slack - lead_)));
+        else if (slack > lead_ + wander_ + 1.1)
+            slip(-static_cast<std::int64_t>(std::floor(slack - lead_ - wander_)));
     }
 
     void reindex() {
@@ -668,6 +670,7 @@ private:
     CopyPlan inPlan_;
     CopyPlan outPlan_;
     HostPort host_;
+    double wander_ = 0;  // samples by which the two positions may move against each other
     double lead_ = 0.1;
     double meanTicks_ = 0;
     std::uint64_t maxTicks_ = 0;

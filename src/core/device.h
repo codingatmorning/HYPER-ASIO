@@ -56,6 +56,8 @@ struct DmaStream {
     std::uint32_t registerStep = 1;
     // Fixed converter/bus delay. Software cannot shorten it; it is only reported to the host.
     std::uint32_t converterFrames = 0;
+    // How far the position may be off for a while, if it is not read from hardware but estimated.
+    std::uint32_t wanderFrames = 0;
 
     explicit operator bool() const { return ring != nullptr; }
 };
@@ -92,6 +94,10 @@ struct DeviceDescription {
     std::string name;
     std::uint32_t inputs = 0;
     std::uint32_t outputs = 0;
+    bool automaticInput = false;  // what the driver takes if the user leaves the choice to it
+    bool automaticOutput = false;
+
+    bool operator==(const DeviceDescription&) const = default;
 };
 
 }  // namespace hyperasio

@@ -2,6 +2,7 @@
 #if defined(_WIN32)
 
 #include "device/ks_transport.h"
+#include "device/windows_audio.h"
 
 // clang-format off
 #include <setupapi.h>
@@ -14,13 +15,6 @@ namespace {
 
 // KSCATEGORY_REALTIME, declared by MinGW but absent from its libraries.
 constexpr GUID kRealtimeCategory{0xeb115ffc, 0x10c8, 0x4964, {0x83, 0x1d, 0x6d, 0xcb, 0x02, 0xe6, 0xf2, 0x3f}};
-
-std::string narrow(const wchar_t* w) {
-    const int n = WideCharToMultiByte(CP_ACP, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(n > 0 ? static_cast<std::size_t>(n - 1) : 0, '\0');
-    if (n > 1) WideCharToMultiByte(CP_ACP, 0, w, -1, s.data(), n, nullptr, nullptr);
-    return s;
-}
 
 // Looked up by hand because MinGW declares it without its fourth parameter.
 BOOL interfaceAlias(HDEVINFO set, SP_DEVICE_INTERFACE_DATA* itf, const GUID* category, SP_DEVICE_INTERFACE_DATA* alias) {
@@ -40,10 +34,9 @@ public:
         SP_DEVICE_INTERFACE_DATA itf{};
         itf.cbSize = sizeof itf;
         for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &category, i, &itf); ++i) {
-            // WaveRT filters also register as KSCATEGORY_REALTIME.
+            if (itf.Flags & SPINT_REMOVED) continue;
             SP_DEVICE_INTERFACE_DATA alias{};
             alias.cbSize = sizeof alias;
-            if (!interfaceAlias(set, &itf, &realtime, &alias) || (alias.Flags & SPINT_REMOVED)) continue;
 
             alignas(8) unsigned char buffer[sizeof(DWORD) + 2048 * sizeof(wchar_t)];
             auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buffer);
@@ -54,7 +47,8 @@ public:
 
             Filter f;
             f.path = detail->DevicePath;
-            wchar_t text[512];
+            f.realtime = interfaceAlias(set, &itf, &realtime, &alias) && !(alias.Flags & SPINT_REMOVED);
+            wchar_t text[512] = {};
             if (SetupDiGetDeviceInstanceIdW(set, &dev, text, 512, nullptr)) f.deviceInstance = text;
             if (SetupDiGetDeviceRegistryPropertyW(set, &dev, SPDRP_FRIENDLYNAME, nullptr, reinterpret_cast<BYTE*>(text),
                                                   sizeof text, nullptr) ||
